@@ -62,5 +62,5 @@ SteamVR on the author's PC, and Meta Quest 3 through Virtual Desktop's VDXR. NVI
 
 Support: https://buymeacoffee.com/scubasteve2365
 
-Version 1.0. Credits and licences are in THIRD-PARTY-NOTICES.txt. MIT licensed, by scubasteve2365.
+Version 1.0.1. Credits and licences are in THIRD-PARTY-NOTICES.txt. MIT licensed, by scubasteve2365.
 This is a fan mod, not made or approved by Moon Studios or Xbox Game Studios.

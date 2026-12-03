@@ -20,8 +20,8 @@
 #include "MinHook.h"
 #include "../xr/WotwXR.h"
 
-#define MOD_VERSION "1.0"
-#define MOD_BUILD 6
+#define MOD_VERSION "1.0.1"
+#define MOD_BUILD 7
 
 // ---------------------------------------------------------------- log
 static std::wstring g_gameDir;
@@ -293,6 +293,8 @@ static uint32_t g_renderCalls = 0, g_eyePairs = 0, g_flatSkipped = 0;
 static bool g_vrStarted = false;
 static uint32_t g_webBlocked = 0;
 static void ApplyScreenShake();
+static void ApplyDistortion();
+static int g_labDistortion = -1;  // lab: allowDistortion held off (0), on (1) or left to the game (-1)
 static void Hook(MethodInfo* m, void* detour, void** orig, const char* name);
 static double g_capNext = 0, g_capWaitSum = 0, g_capWaitMax = 0, g_eyeCpuSum = 0, g_eyeCpuMax = 0, g_lastFrameT = 0, g_frameMax = 0;
 static uint32_t g_capped = 0, g_late = 0;
@@ -421,6 +423,7 @@ static void PollCommands() {
         else if (c == "vr") { int n; ls >> n; g_vrOn = n != 0; }
         else if (c == "flat") { int n; ls >> n; g_flatToo = n != 0; }
         else if (c == "thundershake" || c == "shake") { ls >> g_set.screenShake; Log("CMD screen shake %s", g_set.screenShake ? "on" : "off"); }
+        else if (c == "distortion") { int n; ls >> n; g_labDistortion = n; Log("CMD distortion %s", n < 0 ? "game's own" : n ? "on" : "off"); }
         else if (c == "isroff") { int n; ls >> n; g_isrOff = n != 0; }
         else if (c == "rightgame") { int n; ls >> n; g_rightUsesGameView = n != 0; }
         else if (c == "recenter") wxr::Recenter();
@@ -610,6 +613,7 @@ static void hkRender(Il2CppObject* self, void* ctx, Il2CppArray* cams, MethodInf
         menu::Update(now);
         Periodic();
         ApplyScreenShake();
+        ApplyDistortion();
         Il2CppObject* gsNow = GameSettingsInstance();
         // Wait until the game has loaded its saved settings (GameSettings.HasLoadedGameSettingsOnce, 0x50): set earlier,
         // the game's load put HDR, dynamic resolution and motion blur back on (RigB, 2026-11-20).
@@ -743,6 +747,57 @@ static void WatchShake(Il2CppObject* cam) {
         }
     }
     g_lastCamX = x; g_lastCamY = y; g_haveLastCam = true;
+}
+
+// ---------------------------------------------------------------- probe: screen effects (boss-defeat distortion hunt)
+// Boss deaths play data-driven MoonTimelines, so which effect warps the picture is in the assets. Log the timeline
+// animators that can move or warp the picture when they play: DistortionAnimator (distortion strength on renderers),
+// CameraAnimator (zoom and camera target), UberPostAnimator (post settings). One line per object, at most every 2 s.
+// MoonRenderPipelineAsset.allowDistortion is the game's own global switch for every refraction effect (its profiling
+// toggle DistortionProfilingSetting.SetState sets only that); lab command "distortion 0|1|-1" holds it off, on, or
+// leaves it to the game. Log only by default.
+typedef void (*Sample_t)(Il2CppObject*, float, bool, MethodInfo*);
+static Sample_t oSampleDist, oSampleCam, oSampleUber;
+struct FxSeen { Il2CppObject* o; double t; };
+static std::vector<FxSeen> g_fxSeen;
+static uint32_t g_fxLines = 0;
+static MethodInfo* g_mCurAsset; static size_t g_offAllowDist = 0;
+static void FxLog(const char* kind, Il2CppObject* self, float v) {
+    double t = Now(); bool known = false;
+    for (auto& e : g_fxSeen) if (e.o == self) { if (t - e.t < 2.0) return; e.t = t; known = true; break; }
+    if (!known) { if (g_fxSeen.size() >= 256) g_fxSeen.erase(g_fxSeen.begin()); g_fxSeen.push_back({self, t}); }
+    if (g_fxLines >= 2000) return;
+    g_fxLines++;
+    std::string name = "?";
+    if (mObjName) { Il2CppString* s = (Il2CppString*)GetObj(mObjName, self); if (s) { name.clear(); for (int i = 0; i < s->length && i < 120; i++) name += (char)s->chars[i]; } }
+    int frame = mTimeFrame ? SI(mTimeFrame) : 0;
+    Log("FX %s '%s' t %.2f frame %d%s", kind, name.c_str(), v, frame, known ? "" : " (first)");
+}
+static void hkSampleDist(Il2CppObject* self, float v, bool f, MethodInfo* m) { FxLog("DistortionAnimator", self, v); oSampleDist(self, v, f, m); }
+static void hkSampleCam(Il2CppObject* self, float v, bool f, MethodInfo* m) { FxLog("CameraAnimator", self, v); oSampleCam(self, v, f, m); }
+static void hkSampleUber(Il2CppObject* self, float v, bool f, MethodInfo* m) { FxLog("UberPostAnimator", self, v); oSampleUber(self, v, f, m); }
+static void ApplyDistortion() {
+    if (!g_mCurAsset || !g_offAllowDist) return;
+    Il2CppObject* a = P<Il2CppObject* (*)(MethodInfo*)>(g_mCurAsset)(g_mCurAsset);
+    if (!a) return;
+    uint8_t* b = (uint8_t*)a + g_offAllowDist;
+    static int s_logged = -2;
+    if (s_logged == -2) { s_logged = *b; Log("FX allowDistortion is %d at start", *b); }
+    if (g_labDistortion >= 0 && *b != (uint8_t)g_labDistortion) { *b = (uint8_t)g_labDistortion; Log("FX allowDistortion set to %d", g_labDistortion); }
+}
+static void SetupFxProbe() {
+    void* k;
+    if ((k = FindClass("", "DistortionAnimator"))) Hook(FindMethod(k, "SampleValue", 2), (void*)&hkSampleDist, (void**)&oSampleDist, "DistortionAnimator.SampleValue (probe)");
+    if ((k = FindClass("", "CameraAnimator"))) Hook(FindMethod(k, "SampleValue", 2), (void*)&hkSampleCam, (void**)&oSampleCam, "CameraAnimator.SampleValue (probe)");
+    if ((k = FindClass("", "UberPostAnimator"))) Hook(FindMethod(k, "SampleValue", 2), (void*)&hkSampleUber, (void**)&oSampleUber, "UberPostAnimator.SampleValue (probe)");
+    void* kMgr = FindClass("Moon.Rendering", "MoonRenderPipelineManager");
+    void* kAsset = FindClass("Moon.Rendering", "MoonRenderPipelineAsset");
+    g_mCurAsset = kMgr ? FindMethod(kMgr, "get_currentAsset", 0) : nullptr;
+    typedef size_t (*FieldOff_t)(void*);
+    FieldOff_t fieldOff = (FieldOff_t)GetProcAddress(g_ga, "il2cpp_field_get_offset");
+    void* fld = kAsset ? il2cpp_class_get_field_from_name(kAsset, "allowDistortion") : nullptr;
+    g_offAllowDist = (fld && fieldOff) ? fieldOff(fld) : 0;
+    Log("HOOKMAP MoonRenderPipelineAsset.allowDistortion %s (offset 0x%zX), currentAsset %s", g_offAllowDist ? "found" : "NOT FOUND", g_offAllowDist, g_mCurAsset ? "found" : "NOT FOUND");
 }
 
 // ---------------------------------------------------------------- offline: the game's web requests
@@ -887,6 +942,7 @@ static void Setup() {
     Hook(Need(FindClass("", "LightningController"), "LightningController", "InitiateLightningEvent", 1), (void*)&hkLightning, (void**)&oLightning, "LightningController.InitiateLightningEvent");
     { void* k = FindClass("", "CameraShakeLogic"); g_fGlobalShake = k ? il2cpp_class_get_field_from_name(k, "GlobalShakeMultiplier") : nullptr;
       Log("HOOKMAP CameraShakeLogic.GlobalShakeMultiplier %s", g_fGlobalShake ? "found" : "NOT FOUND"); }
+    SetupFxProbe();
     HookWebRequests();
     HookExit();
     if (g_set.labCommands) Log("VEH first-chance exception logger %s (lab)", AddVectoredExceptionHandler(1, EyeVeh) ? "in place" : "FAILED");
