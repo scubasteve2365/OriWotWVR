@@ -21,7 +21,7 @@
 #include "../xr/WotwXR.h"
 
 #define MOD_VERSION "1.0"
-#define MOD_BUILD 5
+#define MOD_BUILD 6
 
 // ---------------------------------------------------------------- log
 static std::wstring g_gameDir;
@@ -282,6 +282,8 @@ static bool g_rightUsesGameView = false;  // the right eye renders through the g
 static uint8_t g_isrSeen[2] = {0xff, 0xff};       // lab: "flat 1" keeps the game's own flat render while VR runs
 static bool g_wantInfo = false, g_wantSnap = false;
 static bool g_eyeCheck = false;      // lab: both eyes from the same place (zero-difference control)
+static bool g_oldDist = false;       // lab: build 5's plane distance (view z translation), to show the tilted-camera bug
+static float g_labTilt = 0;          // lab: tilt the game camera this many degrees (pitch) to stand in for a cutscene camera
 static int g_lastFrame = -1, g_framesSeen = 0;
 static Il2CppObject* g_eyeView[2];
 static Il2CppObject* g_eyeRT[2];
@@ -414,6 +416,8 @@ static void PollCommands() {
         if (c == "info") g_wantInfo = true;
         else if (c == "snap") g_wantSnap = true;
         else if (c == "eyecheck") { int n; ls >> n; g_eyeCheck = n != 0; g_wantFreshViews = true; }  // fresh history for a fair control
+        else if (c == "olddist") { int n; ls >> n; g_oldDist = n != 0; Log("CMD plane distance: %s", g_oldDist ? "build 5 (view z translation)" : "along the view to z 0"); }
+        else if (c == "tilt") { ls >> g_labTilt; Log("CMD lab camera tilt %.2f degrees", g_labTilt); }
         else if (c == "vr") { int n; ls >> n; g_vrOn = n != 0; }
         else if (c == "flat") { int n; ls >> n; g_flatToo = n != 0; }
         else if (c == "thundershake" || c == "shake") { ls >> g_set.screenShake; Log("CMD screen shake %s", g_set.screenShake ? "on" : "off"); }
@@ -472,6 +476,37 @@ static LONG CALLBACK EyeVeh(EXCEPTION_POINTERS* ep) {
     Log("EYES first-chance exception (in eye render %d, step %s): %s", (int)g_inEye, g_eyeStep, line.c_str());
     return EXCEPTION_CONTINUE_SEARCH;
 }
+// Distance from the game camera to the gameplay plane (world z 0), measured along the camera's view.
+// Build 5 used the view matrix's z translation. That equals the distance only while the camera looks straight at the
+// plane. Some cutscenes and a few gameplay spots (end of Silent Woods, player report 2026-11-27) tilt or turn the
+// camera; the z translation then picks up the camera's world x and y (thousands of units in WotW), so the stage scale
+// and the eye gap went wild: eyes too far apart to fuse (looks flat) and head moves swinging the view.
+// Same result as build 5 for an untilted camera. Ori VR used -camera.position.z (Ori 1 never tilted its camera).
+static float g_goodDist = 0;
+static float PlaneDistance(Mat4& view, int frame) {
+    float old = fabsf(M(view, 2, 3));
+    // Camera position c = -R^T t; its forward is -row 2 (Unity's view space looks down -z). The view ray from c meets
+    // z 0 after s = c.z / M(2,2) units.
+    float cz = -(M(view, 0, 2) * M(view, 0, 3) + M(view, 1, 2) * M(view, 1, 3) + M(view, 2, 2) * M(view, 2, 3));
+    float m22 = M(view, 2, 2);
+    float tiltDeg = acosf(fminf(1.f, fabsf(m22))) * 57.29578f;
+    float s = fabsf(m22) > 0.2f ? cz / m22 : -1;
+    bool ok = s > 0.01f;
+    float dist = g_oldDist ? old : ok ? s : (g_goodDist > 0 ? g_goodDist : (old > 0.01f ? old : 0.01f));
+    if (dist < 0.01f) dist = 0.01f;
+    if (ok) g_goodDist = s;
+    static bool tilted = false; static float maxTilt = 0, maxOldErr = 0; static int since = 0;
+    bool nowTilted = tiltDeg > 0.5f;
+    if (nowTilted && !tilted) { since = frame; maxTilt = 0; maxOldErr = 0;
+        Log("CAMTILT frame %d: the game camera turned %.1f degrees off the plane, plane distance %.2f (build 5 would use %.2f)%s",
+            frame, tiltDeg, dist, old, ok ? "" : ", no plane in view: last good distance kept"); }
+    if (nowTilted) { if (tiltDeg > maxTilt) maxTilt = tiltDeg; float e = fabsf(old - dist); if (e > maxOldErr) maxOldErr = e; }
+    if (!nowTilted && tilted)
+        Log("CAMTILT frame %d: camera straight again after %d frames, largest tilt %.1f degrees, largest build 5 distance error %.1f units",
+            frame, frame - since, maxTilt, maxOldErr);
+    tilted = nowTilted;
+    return dist;
+}
 static void* g_savedGameView;  // the pipeline, owner and settings the eye views were made for
 static void RenderEyes(Il2CppObject* self, void* ctx, Il2CppArray* cams, Il2CppObject* cam, int frame) {
     double t0 = Now();
@@ -506,8 +541,12 @@ static void RenderEyes(Il2CppObject* self, void* ctx, Il2CppArray* cams, Il2CppO
     if (!g_gameDev) { ID3D11Texture2D* t = (ID3D11Texture2D*)TexPtr(g_eyeRT[0]); if (t) { t->GetDevice(&g_gameDev); g_gameDev->GetImmediateContext(&g_gameCtx); } }
     g_issue((void*)&OnGpuEvent, 10);
     Mat4 view = CamGetMat(mCamGetW2C, cam), proj = CamGetMat(mCamGetProj, cam);
-    float dist = fabsf(M(view, 2, 3));
-    if (dist < 0.01f) dist = 0.01f;
+    if (g_labTilt != 0) {  // lab: pitch the view about the camera, as a tilted cutscene camera would
+        float a = g_labTilt * 3.14159265f / 180, c = cosf(a), s = sinf(a); Mat4 t = view;
+        for (int k = 0; k < 4; k++) { M(t, 1, k) = c * M(view, 1, k) - s * M(view, 2, k); M(t, 2, k) = s * M(view, 1, k) + c * M(view, 2, k); }
+        view = t;
+    }
+    float dist = PlaneDistance(view, frame);
     float planeW = 2 * dist / M(proj, 0, 0), planeH = 2 * dist / M(proj, 1, 1);  // the z 0 rectangle the flat game shows
     float upm = planeW / g_set.stageWidth;  // game units per metre on the stage
     Il2CppArray* views = *(Il2CppArray**)((uint8_t*)self + 0x20);  // MoonRenderPipeline.views
@@ -526,8 +565,9 @@ static void RenderEyes(Il2CppObject* self, void* ctx, Il2CppArray* cams, Il2CppO
         // because the rectangle grows with the distance.
         float planeZ = g_set.popOut * dist, grow = (dist + planeZ) / dist;
         float wz = planeW * grow, hz = planeH * grow, dz = eyeDist + planeZ;
-        M(pe, 0, 0) = 2 * dz / wz; M(pe, 0, 2) = -2 * x / wz;
-        M(pe, 1, 1) = 2 * dz / hz; M(pe, 1, 2) = -2 * y / hz;
+        // Keep any lens shift the game's camera has (cutscene cameras): the window moves with the grown rectangle.
+        M(pe, 0, 0) = 2 * dz / wz; M(pe, 0, 2) = M(proj, 0, 2) - 2 * x / wz;
+        M(pe, 1, 1) = 2 * dz / hz; M(pe, 1, 2) = M(proj, 1, 2) - 2 * y / hz;
         CamSetMat(mCamSetW2C, cam, ve); CamSetMat(mCamSetProj, cam, pe);
         SetTarget(cam, g_eyeRT[e]);
         if (!(e == 1 && g_rightUsesGameView)) views->data[0] = g_eyeView[e];
