@@ -20,8 +20,8 @@
 #include "MinHook.h"
 #include "../xr/WotwXR.h"
 
-#define MOD_VERSION "1.0.1"
-#define MOD_BUILD 7
+#define MOD_VERSION "1.0.2"
+#define MOD_BUILD 8
 
 // ---------------------------------------------------------------- log
 static std::wstring g_gameDir;
