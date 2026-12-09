@@ -8,6 +8,7 @@
 #include <d3d11_1.h>
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -520,12 +521,29 @@ static void __stdcall OnRenderEvent(int) {
         }
         Log("XR game side opened the shared ring on the game's device");
     }
-    // The oldest-written slot the XR side is not holding. Never wait: a busy slot is skipped and counted.
+    // Slots the XR side is not holding, oldest-written first (seq 0 = free). Never wait: try each in turn and take the
+    // first whose pair is free. Trying only the oldest froze the picture for good if that one slot ever stayed busy
+    // (1.0.1 field report: "skipped busy" on every frame from then on, game and sound still running).
+    Slot* order[kSlots]; int n = 0;
+    for (auto& s : g_slots) if (!s.xrHolds) order[n++] = &s;
+    std::sort(order, order + n, [](Slot* a, Slot* b) { return a->seq < b->seq; });
     Slot* best = nullptr;
-    for (auto& s : g_slots) if (!s.xrHolds && (!best || s.seq < best->seq)) best = &s;  // seq 0 = free, else the oldest unshown
-    if (!best) { std::lock_guard<std::mutex> sl(g_statMx); g_stats.skippedNoSlots++; return; }
-    if (best->gameMx[0]->AcquireSync(0, 0) != S_OK) { std::lock_guard<std::mutex> sl(g_statMx); g_stats.skippedBusy++; return; }
-    if (best->gameMx[1]->AcquireSync(0, 0) != S_OK) { best->gameMx[0]->ReleaseSync(0); std::lock_guard<std::mutex> sl(g_statMx); g_stats.skippedBusy++; return; }
+    for (int i = 0; i < n && !best; i++) {
+        Slot* s = order[i];
+        if (s->gameMx[0]->AcquireSync(0, 0) != S_OK) continue;
+        if (s->gameMx[1]->AcquireSync(0, 0) != S_OK) { s->gameMx[0]->ReleaseSync(0); continue; }
+        best = s;
+    }
+    static uint32_t s_stuck = 0;
+    if (!best) {
+        if (++s_stuck == 240) {  // about 2 s at 120 Hz with no slot taken: say so once, with the ring's state
+            Log("XR RING STUCK: no free slot for 240 frames (%d not held by the XR side)", n);
+            for (int i = 0; i < kSlots; i++) Log("XR RING slot %d seq %llu xr holds %d", i, (unsigned long long)g_slots[i].seq.load(), (int)g_slots[i].xrHolds.load());
+        }
+        std::lock_guard<std::mutex> sl(g_statMx); if (n) g_stats.skippedBusy++; else g_stats.skippedNoSlots++; return;
+    }
+    if (s_stuck >= 240) Log("XR RING moving again after %u frames", s_stuck);
+    s_stuck = 0;
     for (int e = 0; e < 2; e++) g_gameCtx->CopyResource(best->gameTex[e], (ID3D11Texture2D*)p.tex[e]);
     best->views = p.views;
     best->seq = ++g_seq;
@@ -546,8 +564,11 @@ static Slot* TakeNewest() {
     for (auto& s : g_slots) {
         if (&s == newest || &s == g_shown || !s.seq || s.xrHolds) continue;
         if (s.xrMx[0]->AcquireSync(1, 0) == S_OK) {
-            if (s.xrMx[1]->AcquireSync(1, 0) == S_OK) { s.xrMx[1]->ReleaseSync(0); s.seq = 0; g_dropped++; }
-            s.xrMx[0]->ReleaseSync(0);
+            // Both halves taken: hand the pair back to the game side. Only one taken (the game side is still releasing the
+            // other half): put this half back as it was, key 1. Releasing it to key 0 left the pair split, one half at 0 and
+            // one at 1, which neither side could ever take again: the frozen picture in the 1.0.1 field report.
+            if (s.xrMx[1]->AcquireSync(1, 0) == S_OK) { s.xrMx[1]->ReleaseSync(0); s.xrMx[0]->ReleaseSync(0); s.seq = 0; g_dropped++; }
+            else s.xrMx[0]->ReleaseSync(1);
         }
     }
     if (!newest) return nullptr;
